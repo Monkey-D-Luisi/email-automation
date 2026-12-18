@@ -15,8 +15,6 @@ public sealed record CreateGmailDraftExportCommand(
     string ReviewerId,
     DraftExportProvider Provider = DraftExportProvider.Gmail) : IRequest<GmailDraftExportRequestResult>;
 
-public sealed record ListGmailDraftExportsQuery(Guid WorkItemId) : IRequest<IReadOnlyList<GmailDraftExport>?>;
-
 public sealed record ClaimGmailDraftExportCommand(
     string DestinationMailboxId,
     TimeSpan LeaseDuration,
@@ -66,11 +64,6 @@ public sealed class CreateGmailDraftExportCommandValidator : AbstractValidator<C
         RuleFor(command => command.ReviewerId).NotEmpty().MaximumLength(128);
         RuleFor(command => command.Provider).IsInEnum();
     }
-}
-
-public sealed class ListGmailDraftExportsQueryValidator : AbstractValidator<ListGmailDraftExportsQuery>
-{
-    public ListGmailDraftExportsQueryValidator() => RuleFor(query => query.WorkItemId).NotEmpty();
 }
 
 public sealed class ClaimGmailDraftExportCommandValidator : AbstractValidator<ClaimGmailDraftExportCommand>
@@ -137,7 +130,6 @@ public sealed class GmailDraftExportCommandHandlers(
     IGmailDraftExportRepository exports,
     TimeProvider timeProvider) :
     IRequestHandler<CreateGmailDraftExportCommand, GmailDraftExportRequestResult>,
-    IRequestHandler<ListGmailDraftExportsQuery, IReadOnlyList<GmailDraftExport>?>,
     IRequestHandler<ClaimGmailDraftExportCommand, GmailDraftExport?>,
     IRequestHandler<CompleteGmailDraftExportCommand, GmailDraftExportTransition>,
     IRequestHandler<FailGmailDraftExportCommand, GmailDraftExportTransition>,
@@ -146,7 +138,7 @@ public sealed class GmailDraftExportCommandHandlers(
 {
     public async Task<GmailDraftExportRequestResult> Handle(CreateGmailDraftExportCommand command, CancellationToken cancellationToken)
     {
-        var item = await GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
+        var item = await workItems.GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
         if (item.Draft?.CurrentRevision.Revision != command.Revision)
             throw new WorkItemStateConflictException("Only the current response draft revision can be exported.");
 
@@ -154,13 +146,6 @@ public sealed class GmailDraftExportCommandHandlers(
             item, command.DestinationMailboxId, command.RecipientEmail, command.ReviewerId, timeProvider.GetUtcNow(), command.Provider));
         var saved = await exports.CreateOrGetAsync(export, item.Version, cancellationToken);
         return new GmailDraftExportRequestResult(saved.Export, saved.Created);
-    }
-
-    public async Task<IReadOnlyList<GmailDraftExport>?> Handle(ListGmailDraftExportsQuery query, CancellationToken cancellationToken)
-    {
-        if (await workItems.GetByIdAsync(query.WorkItemId, cancellationToken) is null)
-            return null;
-        return await exports.ListByWorkItemAsync(query.WorkItemId, cancellationToken);
     }
 
     public Task<GmailDraftExport?> Handle(ClaimGmailDraftExportCommand command, CancellationToken cancellationToken) =>
@@ -174,8 +159,8 @@ public sealed class GmailDraftExportCommandHandlers(
 
     public async Task<GmailDraftExport> Handle(RetryGmailDraftExportCommand command, CancellationToken cancellationToken)
     {
-        var item = await GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
-        Apply(() => item.EnsureEditableBy(command.ReviewerId));
+        var item = await workItems.GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
+        WorkItemChanges.Apply(() => item.EnsureEditableBy(command.ReviewerId));
         return await exports.RetryAfterManualCheckAsync(
             command.WorkItemId, command.ExportId, command.ExpectedVersion, command.DestinationMailboxId, command.ReviewerId, command.Provider,
             timeProvider.GetUtcNow(), cancellationToken) ?? throw new WorkItemNotFoundException();
@@ -183,22 +168,11 @@ public sealed class GmailDraftExportCommandHandlers(
 
     public async Task<GmailDraftExport> Handle(ReconcileGmailDraftExportCommand command, CancellationToken cancellationToken)
     {
-        var item = await GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
-        Apply(() => item.EnsureEditableBy(command.ReviewerId));
+        var item = await workItems.GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
+        WorkItemChanges.Apply(() => item.EnsureEditableBy(command.ReviewerId));
         return await exports.ReconcileAsync(
             command.WorkItemId, command.ExportId, command.ExpectedVersion, command.DestinationMailboxId, command.ReviewerId,
             command.GmailDraftId, command.Provider, timeProvider.GetUtcNow(), cancellationToken) ?? throw new WorkItemNotFoundException();
-    }
-
-    private async Task<SmartInbox.Domain.WorkItems.WorkItem> GetExpectedAsync(
-        Guid workItemId,
-        int expectedVersion,
-        CancellationToken cancellationToken)
-    {
-        var item = await workItems.GetByIdAsync(workItemId, cancellationToken) ?? throw new WorkItemNotFoundException();
-        if (item.Version != expectedVersion)
-            throw new WorkItemConcurrencyException();
-        return item;
     }
 
     private static T Apply<T>(Func<T> action)
@@ -206,22 +180,6 @@ public sealed class GmailDraftExportCommandHandlers(
         try
         {
             return action();
-        }
-        catch (InvalidOperationException exception)
-        {
-            throw new WorkItemStateConflictException(exception.Message, exception);
-        }
-        catch (ArgumentException exception)
-        {
-            throw new WorkItemValidationException(exception.Message, exception);
-        }
-    }
-
-    private static void Apply(Action action)
-    {
-        try
-        {
-            action();
         }
         catch (InvalidOperationException exception)
         {

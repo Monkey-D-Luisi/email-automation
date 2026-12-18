@@ -10,6 +10,23 @@ namespace SmartInbox.API.Tests.WorkItems;
 public sealed class WorkItemEndpointsTests(PostgresApiFixture fixture)
 {
     [Fact]
+    public async Task Export_history_requires_a_reviewer_before_disclosing_whether_an_item_exists()
+    {
+        var (host, client) = fixture.CreateProcessingHost(new FakeEmailAnalysisProvider());
+        using var hostLifetime = host;
+        using var clientLifetime = client;
+        var path = $"/api/v1/work-items/{Guid.NewGuid():D}/draft-exports";
+        client.DefaultRequestHeaders.Authorization = null;
+
+        using var anonymous = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+
+        await LoginAsync(client);
+        using var missing = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
+    [Fact]
     public async Task Reviewer_can_correct_verify_draft_approve_resolve_and_inspect_audit()
     {
         await fixture.ResetAsync();
@@ -47,6 +64,11 @@ public sealed class WorkItemEndpointsTests(PostgresApiFixture fixture)
         var page = await client.GetFromJsonAsync<WorkItemListResponse>("/api/v1/work-items?requiresReview=true&pageSize=10");
         var listed = Assert.Single(page!.Items, item => item.SourceMessageId == ingestionBody.Id);
         Assert.Equal("PendingReview", listed.Status);
+
+        using var exports = await client.GetAsync($"/api/v1/work-items/{listed.Id:D}/draft-exports");
+        Assert.Equal(HttpStatusCode.OK, exports.StatusCode);
+        using var historyBefore = System.Text.Json.JsonDocument.Parse(await exports.Content.ReadAsStringAsync());
+        Assert.Empty(historyBefore.RootElement.GetProperty("exports").EnumerateArray());
 
         using var detailBefore = await client.GetAsync($"/api/v1/work-items/{listed.Id:D}");
         detailBefore.EnsureSuccessStatusCode();

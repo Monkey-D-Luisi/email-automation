@@ -51,6 +51,16 @@ This is a single-operator localhost design, not production identity management. 
 
 ### Phase 3 implementation
 
+Review commands handle assignment, facts, decisions and resolution. They depend on
+the work item repository and clock. Draft creation has a separate handler that can
+load the source message and request a proposal. Both use the same expected-version
+check. An external proposal may take time, so saving it requires a fresh read.
+
+The export history query delegates directly to the repository. A missing work
+item produces HTTP 404. An existing item with no exports returns HTTP 200 and an
+empty list. All export routes inherit the reviewer group's authentication and
+antiforgery policy. No query creates a draft or sends mail.
+
 - Domain types are in `SmartInbox.Domain/WorkItems`. Application commands, validators, projections, and ports are in `SmartInbox.Application/WorkItems`; EF records, configuration, mapping, and the repository are in `SmartInbox.Infrastructure/WorkItems/Persistence`.
 - `CompleteProcessingAsync` inserts the `WorkItem` and its initial audit entry in the same transaction as classification and the `Processed` status. A unique index on `SourceMessageId` prevents duplicate queue entries. `20261021122611_AddHumanReviewAndDrafts` backfills already processed messages, facts as unverified, and a system creation event.
 - Work item updates use an integer concurrency token. The application requires the client's `ExpectedVersion`, and PostgreSQL's concurrency check rejects a stale update. A successful aggregate update, appended draft revisions, and appended audit events share one save. Review history is returned in time order; application operations do not update or delete audit rows.
