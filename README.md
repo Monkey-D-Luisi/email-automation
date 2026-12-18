@@ -1,10 +1,28 @@
 # Smart Inbox Automation
 
-Smart Inbox Automation is a local portfolio demonstration that receives, validates, deduplicates, classifies, and reviews synthetic email messages. Phases 1–4 and the Outlook extension are implemented on `main`, which contains the reviewed `feature/outlook-graph-integration` release and preserves its history. Clone the complete demo with `git clone https://github.com/Monkey-D-Luisi/email-automation.git`.
+Smart Inbox receives email, prevents duplicate work and helps a reviewer check
+facts before approving a draft. The local demo uses synthetic messages, PostgreSQL
+and a fake classifier. It never sends email.
 
-For a fresh Windows machine, start with [docs/DEVELOPMENT_SETUP.md](docs/DEVELOPMENT_SETUP.md). Use synthetic data only. No live Gmail or Outlook OAuth, mailbox polling, external draft creation, email sending, Graph request, or live OpenAI request is included in automated validation.
+Start with the [local setup guide](docs/DEVELOPMENT_SETUP.md). You do not need a
+Google or Microsoft account, n8n or an OpenAI key for the offline review flow.
 
-The demo runs with new local credentials, an empty PostgreSQL database, and the fake classifier. Microsoft/Google accounts, n8n OAuth credentials, OpenAI access, and the original developer's User Secrets are not required for the offline review flow.
+## Follow one message through the code
+
+Imagine a customer asks about an invoice. The mail integration retries the
+same delivery. Later, a reviewer corrects the invoice number while a draft is
+being generated. Where does the system protect their work?
+
+1. [ReceiveInboundMessageCommandHandler](src/SmartInbox.Application/Messages/ReceiveInboundMessage/ReceiveInboundMessageCommandHandler.cs) accepts the delivery and distinguishes a retry from a conflicting message.
+2. [WorkItem](src/SmartInbox.Domain/WorkItems/WorkItem.cs) enforces who can edit the review and which revision can be approved.
+3. [ResponseDraftCommands](src/SmartInbox.Application/WorkItems/Commands/ResponseDraftCommands.cs) checks the version before and after generation. A stale proposal cannot overwrite a correction.
+4. [ListGmailDraftExportsQuery](src/SmartInbox.Application/WorkItems/Queries/ListGmailDraftExportsQuery.cs) reads export history for the reviewer without starting an export. The historical Gmail name also covers Outlook.
+
+Run the [review tests](tests/SmartInbox.Application.Tests/WorkItems/WorkItemCommandHandlerTests.cs) with the .NET 10 SDK. This subset needs no database, provider or mailbox.
+
+```sh
+dotnet test tests/SmartInbox.Application.Tests --filter FullyQualifiedName~WorkItemCommandHandlerTests
+```
 
 ## Validation status
 

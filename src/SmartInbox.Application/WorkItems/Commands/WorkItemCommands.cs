@@ -1,6 +1,5 @@
 using FluentValidation;
 using MediatR;
-using SmartInbox.Application.Messages.Ports;
 using SmartInbox.Application.WorkItems.Models;
 using SmartInbox.Application.WorkItems.Ports;
 using SmartInbox.Domain.Messages;
@@ -33,15 +32,6 @@ public sealed record ReviewFactCommand(
     ReviewFactAction Action,
     string? Value,
     string ReviewerId) : IRequest<int>;
-
-public sealed record SaveResponseDraftCommand(
-    Guid WorkItemId,
-    int ExpectedVersion,
-    string Subject,
-    string Body,
-    string ReviewerId) : IRequest<int>;
-
-public sealed record GenerateResponseDraftCommand(Guid WorkItemId, int ExpectedVersion, string ReviewerId) : IRequest<int>;
 
 public sealed record ApproveResponseDraftCommand(
     Guid WorkItemId,
@@ -99,28 +89,6 @@ public sealed class ReviewFactCommandValidator : AbstractValidator<ReviewFactCom
     }
 }
 
-public sealed class SaveResponseDraftCommandValidator : AbstractValidator<SaveResponseDraftCommand>
-{
-    public SaveResponseDraftCommandValidator()
-    {
-        RuleFor(command => command.WorkItemId).NotEmpty();
-        RuleFor(command => command.ExpectedVersion).GreaterThanOrEqualTo(0);
-        RuleFor(command => command.Subject).NotEmpty().MaximumLength(998);
-        RuleFor(command => command.Body).NotEmpty().MaximumLength(20_000);
-        RuleFor(command => command.ReviewerId).NotEmpty().MaximumLength(128);
-    }
-}
-
-public sealed class GenerateResponseDraftCommandValidator : AbstractValidator<GenerateResponseDraftCommand>
-{
-    public GenerateResponseDraftCommandValidator()
-    {
-        RuleFor(command => command.WorkItemId).NotEmpty();
-        RuleFor(command => command.ExpectedVersion).GreaterThanOrEqualTo(0);
-        RuleFor(command => command.ReviewerId).NotEmpty().MaximumLength(128);
-    }
-}
-
 public sealed class DraftDecisionCommandValidator : AbstractValidator<ApproveResponseDraftCommand>
 {
     public DraftDecisionCommandValidator()
@@ -156,15 +124,10 @@ public sealed class ResolveWorkItemCommandValidator : AbstractValidator<ResolveW
 
 public sealed class WorkItemCommandHandlers(
     IWorkItemRepository workItems,
-    IInboundMessageRepository messages,
-    IResponseDraftProposer draftProposer,
-    EmailDraftingOptions draftingOptions,
     TimeProvider timeProvider) :
     IRequestHandler<StartReviewCommand, int>,
     IRequestHandler<UpdateReviewCommand, int>,
     IRequestHandler<ReviewFactCommand, int>,
-    IRequestHandler<SaveResponseDraftCommand, int>,
-    IRequestHandler<GenerateResponseDraftCommand, int>,
     IRequestHandler<ApproveResponseDraftCommand, int>,
     IRequestHandler<RejectResponseDraftCommand, int>,
     IRequestHandler<ResolveWorkItemCommand, int>
@@ -202,66 +165,6 @@ public sealed class WorkItemCommandHandlers(
             }
         }, cancellationToken);
 
-    public Task<int> Handle(SaveResponseDraftCommand command, CancellationToken cancellationToken) =>
-        SaveDraftAsync(command.WorkItemId, command.ExpectedVersion, command.Subject, command.Body,
-            command.ReviewerId, null, cancellationToken);
-
-    public async Task<int> Handle(GenerateResponseDraftCommand command, CancellationToken cancellationToken)
-    {
-        if (!draftingOptions.Enabled)
-            throw new DraftingDisabledException();
-
-        var item = await GetExpectedAsync(command.WorkItemId, command.ExpectedVersion, cancellationToken);
-        Apply(() => item.EnsureEditableBy(command.ReviewerId));
-        var message = await messages.GetByIdAsync(item.SourceMessageId, cancellationToken)
-            ?? throw new WorkItemNotFoundException();
-        var classification = message.Classification ?? throw new WorkItemValidationException(
-            "A completed classification is required to propose a response draft.");
-        if (message.Subject.Length + message.BodyText.Length > draftingOptions.MaxInputCharacters)
-            throw new WorkItemValidationException("The email exceeds the configured AI drafting input limit.");
-
-        var context = new DraftProposalContext(
-            message.Subject,
-            message.BodyText,
-            classification.Language,
-            classification.Category,
-            item.EffectiveCategory,
-            item.EffectivePriority,
-            item.Facts.Where(fact => fact.Status == ReviewedFactStatus.Verified)
-                .Select(fact => new EmailFact(fact.Type, fact.Value)).ToArray(),
-            item.MissingInformation,
-            item.Facts.Any(fact => fact.Status == ReviewedFactStatus.Unverified));
-        DraftProposalResult proposal;
-        try
-        {
-            proposal = await draftProposer.ProposeAsync(context, cancellationToken);
-        }
-        catch (DraftProposalException)
-        {
-            throw;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            throw new DraftProposalException("The response draft could not be generated.", exception);
-        }
-        if (string.IsNullOrWhiteSpace(proposal.Body) || proposal.Body.Length > 20_000)
-            throw new DraftProposalException("The response draft provider returned invalid content.");
-
-        var subject = string.IsNullOrWhiteSpace(message.Subject) ? "Response" : message.Subject;
-        return await SaveDraftAsync(
-            command.WorkItemId,
-            command.ExpectedVersion,
-            subject,
-            proposal.Body,
-            command.ReviewerId,
-            proposal.Metrics,
-            cancellationToken);
-    }
-
     public Task<int> Handle(ApproveResponseDraftCommand command, CancellationToken cancellationToken) =>
         MutateAsync(command.WorkItemId, command.ExpectedVersion, item =>
             item.ApproveDraft(command.Revision, command.ReviewerId, timeProvider.GetUtcNow()), cancellationToken);
@@ -274,64 +177,19 @@ public sealed class WorkItemCommandHandlers(
         MutateAsync(command.WorkItemId, command.ExpectedVersion, item =>
             item.Resolve(command.ReviewerId, timeProvider.GetUtcNow()), cancellationToken);
 
-    private async Task<int> SaveDraftAsync(
-        Guid id,
-        int expectedVersion,
-        string subject,
-        string body,
-        string reviewerId,
-        EmailAnalysisMetrics? metrics,
-        CancellationToken cancellationToken)
-    {
-        var item = await GetExpectedAsync(id, expectedVersion, cancellationToken);
-        var message = await messages.GetByIdAsync(item.SourceMessageId, cancellationToken)
-            ?? throw new WorkItemNotFoundException();
-        Apply(() => item.SaveDraft(message.SenderEmail ?? string.Empty, subject, body, reviewerId,
-            timeProvider.GetUtcNow(), metrics));
-        await workItems.SaveAsync(item, cancellationToken);
-        return item.Version;
-    }
-
     private async Task<int> MutateAsync(
         Guid id,
         int expectedVersion,
         Action<WorkItem> mutation,
         CancellationToken cancellationToken)
     {
-        var item = await GetExpectedAsync(id, expectedVersion, cancellationToken);
+        var item = await workItems.GetExpectedAsync(id, expectedVersion, cancellationToken);
         var version = item.Version;
-        Apply(() => mutation(item));
+        WorkItemChanges.Apply(() => mutation(item));
         if (item.Version == version)
             return version;
         await workItems.SaveAsync(item, cancellationToken);
         return item.Version;
     }
 
-    private async Task<WorkItem> GetExpectedAsync(Guid id, int expectedVersion, CancellationToken cancellationToken)
-    {
-        var item = await workItems.GetByIdAsync(id, cancellationToken) ?? throw new WorkItemNotFoundException();
-        if (item.Version != expectedVersion)
-            throw new WorkItemConcurrencyException();
-        return item;
-    }
-
-    private static void Apply(Action mutation)
-    {
-        try
-        {
-            mutation();
-        }
-        catch (KeyNotFoundException)
-        {
-            throw new WorkItemFactNotFoundException();
-        }
-        catch (InvalidOperationException exception)
-        {
-            throw new WorkItemStateConflictException(exception.Message, exception);
-        }
-        catch (ArgumentException exception)
-        {
-            throw new WorkItemValidationException(exception.Message, exception);
-        }
-    }
 }

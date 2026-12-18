@@ -4,6 +4,7 @@ namespace SmartInbox.Application.WorkItems.Ports;
 
 public interface IGmailDraftExportRepository
 {
+    // A missing work item returns null. An existing item with no exports returns an empty list.
     Task<IReadOnlyList<GmailDraftExport>?> ListByWorkItemAsync(Guid workItemId, CancellationToken cancellationToken = default);
     Task<(GmailDraftExport Export, bool Created)> CreateOrGetAsync(
         GmailDraftExport export,

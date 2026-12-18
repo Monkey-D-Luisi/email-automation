@@ -36,6 +36,27 @@ The initial migration creates `inbound_messages`, status and fingerprint constra
 
 Migrations are applied explicitly with `dotnet ef database update`. No environment runs implicit migrations when the API starts.
 
+## Follow a review in the browser
+
+1. [ReviewWorkspace](../web/src/components/review-workspace.tsx) loads the session and queue. Retrying the queue leaves the open message and unsaved edits alone.
+2. [ReviewDetail](../web/src/components/review-detail.tsx) loads one message. It adds the saved version to each edit and handles version conflicts. Selecting a different message creates a fresh detail view.
+3. [HumanReview](../web/src/components/human-review.tsx) manages corrections. [ResponseDraft](../web/src/components/response-draft.tsx) keeps unsaved text separate from the revision that can be approved.
+4. [DraftExportPanel](../web/src/components/draft-export-panel.tsx) checks the destination and recipient. Each failed export has its own confirmation. Checking one mailbox cannot authorize a retry for another.
+
+To check the rules without a mailbox, run `npm test` from `web/` and start with [review-state.test.ts](../web/src/lib/review-state.test.ts). The API enforces the final decision.
+
+### Check the boundaries with synthetic messages
+
+| In a local test session | Expected result |
+| --- | --- |
+| Edit a note, fail the queue request once, then retry it. | The queue reloads. The unsaved note stays on screen. |
+| Return two failed exports and confirm the mailbox check for one. | Only that retry becomes available. A found draft ID belongs to one export too. |
+| Confirm an approved draft, then change the destination or edit the body. | Export stays blocked until the visible draft and confirmation match the saved revision and destination. |
+| Return HTTP 409 when saving a note. | Editing stays blocked until the reviewer reloads the latest version. |
+| Select another message. | Its own fields appear with all confirmations cleared. |
+
+Use mocked API responses for export checks. No external account is needed.
+
 ## Phase 3 review design
 
 The implementation follows these review boundaries:
@@ -50,6 +71,16 @@ The implementation follows these review boundaries:
 This is a single-operator localhost design, not production identity management. Its trade-off is that local credentials and one configured reviewer are sufficient for the synthetic demo, while multi-user provisioning, rate limiting, TLS deployment, key rotation, and enterprise session management remain future work. Human corrections and audit history are stored separately from the source message and its immutable classification; retention or deletion must therefore account for both records.
 
 ### Phase 3 implementation
+
+Review commands handle assignment, facts, decisions and resolution. They depend on
+the work item repository and clock. Draft creation has a separate handler that can
+load the source message and request a proposal. Both use the same expected-version
+check. An external proposal may take time, so saving it requires a fresh read.
+
+The export history query delegates directly to the repository. A missing work
+item produces HTTP 404. An existing item with no exports returns HTTP 200 and an
+empty list. All export routes inherit the reviewer group's authentication and
+antiforgery policy. No query creates a draft or sends mail.
 
 - Domain types are in `SmartInbox.Domain/WorkItems`. Application commands, validators, projections, and ports are in `SmartInbox.Application/WorkItems`; EF records, configuration, mapping, and the repository are in `SmartInbox.Infrastructure/WorkItems/Persistence`.
 - `CompleteProcessingAsync` inserts the `WorkItem` and its initial audit entry in the same transaction as classification and the `Processed` status. A unique index on `SourceMessageId` prevents duplicate queue entries. `20261021122611_AddHumanReviewAndDrafts` backfills already processed messages, facts as unverified, and a system creation event.
