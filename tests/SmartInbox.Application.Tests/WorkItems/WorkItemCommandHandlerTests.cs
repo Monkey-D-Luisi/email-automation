@@ -19,7 +19,7 @@ public sealed class WorkItemCommandHandlerTests
         var item = WorkItem.Create(Guid.NewGuid(), Classification(), Now);
         item.StartReview("reviewer-1", Now.AddMinutes(1));
         workItems.GetByIdAsync(item.Id, Arg.Any<CancellationToken>()).Returns(item);
-        var handler = CreateHandler(workItems);
+        var handler = new WorkItemCommandHandlers(workItems, TimeProvider.System);
 
         await Assert.ThrowsAsync<WorkItemConcurrencyException>(() => handler.Handle(
             new UpdateReviewCommand(item.Id, 0, EmailCategory.SupportRequest, EmailPriority.High, null, [], "reviewer-1"),
@@ -32,7 +32,7 @@ public sealed class WorkItemCommandHandlerTests
     public async Task Disabled_ai_drafting_does_not_call_the_provider()
     {
         var proposer = Substitute.For<IResponseDraftProposer>();
-        var handler = CreateHandler(Substitute.For<IWorkItemRepository>(), proposer);
+        var handler = CreateDraftHandler(Substitute.For<IWorkItemRepository>(), proposer);
 
         await Assert.ThrowsAsync<DraftingDisabledException>(() => handler.Handle(
             new GenerateResponseDraftCommand(Guid.NewGuid(), 0, "reviewer-1"),
@@ -65,7 +65,7 @@ public sealed class WorkItemCommandHandlerTests
             .Returns(ProcessedMessage(item.SourceMessageId, classification));
         proposer.ProposeAsync(Arg.Any<DraftProposalContext>(), Arg.Any<CancellationToken>())
             .Returns(new DraftProposalResult("Synthetic response", new EmailAnalysisMetrics("fake", "synthetic-model", 1, 1, null, 1, null)));
-        var handler = CreateHandler(workItems, proposer, messages, enabled: true);
+        var handler = CreateDraftHandler(workItems, proposer, messages, enabled: true);
 
         await Assert.ThrowsAsync<WorkItemStateConflictException>(() => handler.Handle(
             new GenerateResponseDraftCommand(item.Id, item.Version, "reviewer-1"),
@@ -91,7 +91,7 @@ public sealed class WorkItemCommandHandlerTests
         messages.GetByIdAsync(item.SourceMessageId, Arg.Any<CancellationToken>()).Returns(message);
         proposer.ProposeAsync(Arg.Any<DraftProposalContext>(), Arg.Any<CancellationToken>())
             .Returns(new DraftProposalResult("Could you confirm the invoice number?", new EmailAnalysisMetrics("openai", "synthetic-model", 10, 30, null, 8, null)));
-        var handler = CreateHandler(workItems, proposer, messages, enabled: true);
+        var handler = CreateDraftHandler(workItems, proposer, messages, enabled: true);
 
         var version = await handler.Handle(
             new GenerateResponseDraftCommand(item.Id, item.Version, "reviewer-1"),
@@ -124,7 +124,7 @@ public sealed class WorkItemCommandHandlerTests
             .Returns(ProcessedMessage(item.SourceMessageId, classification));
         proposer.ProposeAsync(Arg.Any<DraftProposalContext>(), Arg.Any<CancellationToken>())
             .Returns(new DraftProposalResult(new string('x', 20_001), new EmailAnalysisMetrics("openai", "synthetic-model", 1, 1, null, 1, null)));
-        var handler = CreateHandler(workItems, proposer, messages, enabled: true);
+        var handler = CreateDraftHandler(workItems, proposer, messages, enabled: true);
 
         await Assert.ThrowsAsync<DraftProposalException>(() => handler.Handle(
             new GenerateResponseDraftCommand(item.Id, item.Version, "reviewer-1"),
@@ -132,7 +132,62 @@ public sealed class WorkItemCommandHandlerTests
         await workItems.DidNotReceive().SaveAsync(Arg.Any<WorkItem>(), Arg.Any<CancellationToken>());
     }
 
-    private static WorkItemCommandHandlers CreateHandler(
+    [Fact]
+    public async Task Generated_draft_cannot_overwrite_a_review_changed_during_generation()
+    {
+        var workItems = Substitute.For<IWorkItemRepository>();
+        var messages = Substitute.For<IInboundMessageRepository>();
+        var proposer = Substitute.For<IResponseDraftProposer>();
+        var classification = Classification();
+        var item = WorkItem.Create(Guid.NewGuid(), classification, Now);
+        item.StartReview("reviewer-1", Now.AddMinutes(1));
+        var request = new GenerateResponseDraftCommand(item.Id, item.Version, "reviewer-1");
+        workItems.GetByIdAsync(item.Id, Arg.Any<CancellationToken>()).Returns(item);
+        messages.GetByIdAsync(item.SourceMessageId, Arg.Any<CancellationToken>())
+            .Returns(ProcessedMessage(item.SourceMessageId, classification));
+        proposer.ProposeAsync(Arg.Any<DraftProposalContext>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            item.VerifyFact(item.Facts[0].Id, "reviewer-1", Now.AddMinutes(2));
+            return new DraftProposalResult("Stale response",
+                new EmailAnalysisMetrics("fake", "synthetic-model", 1, 1, null, 1, null));
+        });
+        var handler = CreateDraftHandler(workItems, proposer, messages, enabled: true);
+
+        await Assert.ThrowsAsync<WorkItemConcurrencyException>(() =>
+            handler.Handle(request, CancellationToken.None));
+
+        Assert.Null(item.Draft);
+        await workItems.DidNotReceive().SaveAsync(Arg.Any<WorkItem>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Cancellation_while_requesting_a_draft_does_not_save_a_revision()
+    {
+        var workItems = Substitute.For<IWorkItemRepository>();
+        var messages = Substitute.For<IInboundMessageRepository>();
+        var proposer = Substitute.For<IResponseDraftProposer>();
+        var classification = Classification();
+        var item = WorkItem.Create(Guid.NewGuid(), classification, Now);
+        item.StartReview("reviewer-1", Now.AddMinutes(1));
+        using var cancellation = new CancellationTokenSource();
+        var token = cancellation.Token;
+        workItems.GetByIdAsync(item.Id, token).Returns(item);
+        messages.GetByIdAsync(item.SourceMessageId, token).Returns(ProcessedMessage(item.SourceMessageId, classification));
+        proposer.ProposeAsync(Arg.Any<DraftProposalContext>(), token).Returns(_ =>
+        {
+            cancellation.Cancel();
+            return Task.FromCanceled<DraftProposalResult>(token);
+        });
+        var handler = CreateDraftHandler(workItems, proposer, messages, enabled: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => handler.Handle(
+            new GenerateResponseDraftCommand(item.Id, item.Version, "reviewer-1"), token));
+
+        Assert.Null(item.Draft);
+        await workItems.DidNotReceive().SaveAsync(Arg.Any<WorkItem>(), Arg.Any<CancellationToken>());
+    }
+
+    private static ResponseDraftCommandHandlers CreateDraftHandler(
         IWorkItemRepository workItems,
         IResponseDraftProposer? proposer = null,
         IInboundMessageRepository? messages = null,
